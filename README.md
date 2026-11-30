@@ -51,6 +51,24 @@ npm run preview
 
 For deployment, configure the same `VITE_SUPABASE_URL` and public key in the hosting provider's build environment, then build the Vite app. Keep `.env` private; it is ignored by Git. Add the final deployed URL to the Supabase Auth redirect allowlist.
 
+## Deploy to Vercel from GitHub
+
+1. Push this repository to GitHub. The local `.env` is ignored by Git; do not commit it.
+2. In Vercel, choose **Add New → Project**, import the connected GitHub repository, and keep the repository root as the project root.
+3. Vercel uses the checked-in [`vercel.json`](./vercel.json): `npm ci`, `npm run build`, and `dist` output. No serverless backend is needed.
+4. Before the first deployment, open **Project Settings → Environment Variables** and add:
+   - `VITE_SUPABASE_URL` — the Supabase project URL.
+   - `VITE_SUPABASE_ANON_KEY` — the Supabase publishable key (or legacy anon key). Alternatively use `VITE_SUPABASE_PUBLISHABLE_KEY` instead of this variable.
+
+   Use only the client-side publishable/anon key. Never add a Supabase `service_role` or secret key to Vercel's `VITE_` variables. Set variables for **Production**; enable Preview too only if you want preview deployments to connect to the same Supabase project. Vite embeds `VITE_` values in browser assets, so they are not secret.
+5. Click **Deploy**. Later pushes to the connected production branch trigger deployments automatically. Vercel redeploys when environment variables change.
+6. After Vercel assigns the production domain, open Supabase **Authentication → URL Configuration**:
+   - Set **Site URL** to the production Vercel URL.
+   - Add that exact URL to **Redirect URLs**. Add your local development URL if you still use it. If using Vercel Preview deployments, allow only the preview URL pattern you intend to use.
+7. Confirm the Supabase SQL migration has been applied before signing in. Test signup/login and password-reset email redirects on the deployed domain.
+
+Do not upload or commit `.env` to GitHub. Enter the two public client settings directly in Vercel's Environment Variables UI. If a service-role or secret key is present in any local env file, do not deploy it; rotate it if it has already been exposed.
+
 ## Data, security and compatibility
 
 Cloud work-log CRUD runs through the service layer and Supabase client. PostgreSQL RLS restricts reads, inserts, updates and deletes to `auth.uid() = user_id`. No service-role key or separate backend server is used. Work dates and wall-clock start times are stored as PostgreSQL `date` and `time` values; historical records with no start time remain nullable and are flagged for completion in the app. End times continue to be calculated from local work date, start time and duration.
