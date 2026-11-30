@@ -1,10 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
   Activity, Archive, BriefcaseBusiness, CalendarDays, Check, ChevronLeft, ChevronRight, Clock3, Copy, Download,
-  FileText, FolderKanban, Home, List, Pencil, Plus, Search, Settings as SettingsIcon, Trash2, Upload, X,
+  FileText, FolderKanban, Home, List, LogOut, Pencil, Plus, Search, Settings as SettingsIcon, Trash2, Upload, UserRound, X,
 } from 'lucide-react'
 import { db } from './db'
 import { CATEGORIES, type AppSettings, type Category, type WorkLog, type WorkLogBackup } from './types'
+import { useAuth } from './hooks/useAuth'
+import { isSupabaseConfigured } from './lib/supabase'
+import { AuthScreen } from './components/AuthScreen'
+import { MigrationScreen } from './components/MigrationScreen'
+import { signOut } from './services/authService'
+import { createWorkLog, deleteWorkLog as deleteCloudWorkLog, getWorkLogIds, getWorkLogs, importWorkLogBatch, replaceWorkLogs, searchWorkLogs, updateWorkLog as updateCloudWorkLog } from './services/workLogService'
+import { getMigrationCounts } from './services/migrationService'
 
 const APP_VERSION = '0.1.0'
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -192,12 +199,16 @@ function WorkLogCard({ log, onEdit, onDuplicate, onDelete }: {
 }
 
 export default function App() {
+  const { user, loading: authLoading, error: authStateError } = useAuth()
+  const [passwordRecovery, setPasswordRecovery] = useState(() => window.location.hash.includes('type=recovery'))
   const [screen, setScreen] = useState<Screen>('dashboard')
   const [form, setForm] = useState<WorkLogForm>(emptyForm)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [logs, setLogs] = useState<WorkLog[]>([])
   const [settings, setSettings] = useState<AppSettings>({ key: 'app-settings', defaultCategory: 'Development' })
   const [loading, setLoading] = useState(true)
+  const [loadedUserId, setLoadedUserId] = useState<string | null>(null)
+  const [cloudStatus, setCloudStatus] = useState<'checking' | 'connected' | 'offline' | 'error'>('checking')
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [search, setSearch] = useState('')
@@ -211,31 +222,110 @@ export default function App() {
   const [restoreMode, setRestoreMode] = useState<'merge' | 'replace'>('merge')
   const [restoreMessage, setRestoreMessage] = useState('')
   const [restoreError, setRestoreError] = useState('')
+  const [showMigration, setShowMigration] = useState(false)
   const saveAndAddAnother = useRef(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const formElement = useRef<HTMLFormElement>(null)
 
   async function refreshLogs() {
+    if (!user) return
+    let rows: WorkLog[]
     try {
-      const [rows, savedSettings] = await Promise.all([
-        db.workLogs.orderBy('workDate').reverse().toArray(),
-        db.settings.get('app-settings'),
-      ])
-      setLogs(rows)
-      if (savedSettings) setSettings(savedSettings)
-      else {
-        const initialSettings: AppSettings = { key: 'app-settings', defaultCategory: 'Development' }
-        await db.settings.put(initialSettings)
-        setSettings(initialSettings)
-      }
-    } catch {
-      setError('Could not load work logs from this device.')
-    } finally {
-      setLoading(false)
+      rows = await getWorkLogs(user.id)
+    } catch (reason) {
+      setCloudStatus(navigator.onLine ? 'error' : 'offline')
+      throw reason
+    }
+    setLogs(rows)
+    setCloudStatus('connected')
+    const savedSettings = await db.settings.get('app-settings')
+    if (savedSettings) setSettings(savedSettings)
+    else {
+      const initialSettings: AppSettings = { key: 'app-settings', defaultCategory: 'Development' }
+      await db.settings.put(initialSettings)
+      setSettings(initialSettings)
     }
   }
 
-  useEffect(() => { void refreshLogs() }, [])
+  useEffect(() => {
+    let active = true
+    if (!user) {
+      setLogs([])
+      setLoadedUserId(null)
+      setCloudStatus('checking')
+      setLoading(false)
+      setShowMigration(false)
+      setCloudStatus('checking')
+      return () => { active = false }
+    }
+    setLoading(true)
+    setLoadedUserId(null)
+    setLogs([])
+    setShowMigration(false)
+    setError('')
+    void getWorkLogs(user.id).then(async cloudRows => {
+      if (!active) return
+      setLogs(cloudRows)
+      setCloudStatus('connected')
+      const [localResult, settingsResult] = await Promise.allSettled([
+        db.workLogs.toArray(),
+        db.settings.get('app-settings'),
+      ])
+      if (!active) return
+      const localRows = localResult.status === 'fulfilled' ? localResult.value : []
+      if (localResult.status === 'rejected') setError('Could not inspect local IndexedDB migration records.')
+      if (settingsResult.status === 'fulfilled' && settingsResult.value) {
+        setSettings(settingsResult.value)
+      } else if (settingsResult.status === 'rejected') {
+        setError('Could not read local application settings.')
+      } else {
+        const initialSettings: AppSettings = { key: 'app-settings', defaultCategory: 'Development' }
+        try {
+          await db.settings.put(initialSettings)
+          if (active) setSettings(initialSettings)
+        } catch {
+          if (active) setError('Could not initialize local application settings.')
+        }
+      }
+      const marker = `worklog-migration-complete:${user.id}`
+      let completed = false
+      try {
+        completed = localStorage.getItem(marker) === 'true'
+      } catch {
+        setError('Browser storage is unavailable; local migration may be offered again next time.')
+      }
+      setShowMigration(localRows.length > 0 && !completed)
+      setLoadedUserId(user.id)
+    }).catch((reason: unknown) => {
+      if (active) {
+        setLogs([])
+        setLoadedUserId(user.id)
+        setCloudStatus(navigator.onLine ? 'error' : 'offline')
+        setError(reason instanceof Error ? reason.message : 'Could not load your cloud work logs.')
+      }
+    }).finally(() => {
+      if (active) setLoading(false)
+    })
+    return () => { active = false }
+  }, [user?.id])
+
+  useEffect(() => {
+    if (!user) return
+    const handleOffline = () => setCloudStatus('offline')
+    const handleOnline = () => {
+      setCloudStatus('checking')
+      void refreshLogs().then(() => setCloudStatus('connected')).catch((reason: unknown) => {
+        setCloudStatus('error')
+        setError(reason instanceof Error ? reason.message : 'Could not reconnect to your cloud work logs.')
+      })
+    }
+    window.addEventListener('offline', handleOffline)
+    window.addEventListener('online', handleOnline)
+    return () => {
+      window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('online', handleOnline)
+    }
+  }, [user?.id])
 
   const totalToday = useMemo(() => logs.filter(log => log.workDate === today()).reduce((sum, log) => sum + log.durationMinutes, 0), [logs])
   const thisWeek = useMemo(() => {
@@ -255,9 +345,8 @@ export default function App() {
   }, [form.startTime, duration])
 
   const filteredLogs = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase()
-    return logs.filter(log => isWithinFilter(log.workDate, dateFilter, customFrom, customTo)
-      && (!query || [log.taskTitle, log.description, log.category, log.projectName ?? ''].some(value => value.toLocaleLowerCase().includes(query))))
+    return searchWorkLogs(logs, search)
+      .filter(log => isWithinFilter(log.workDate, dateFilter, customFrom, customTo))
   }, [logs, search, dateFilter, customFrom, customTo])
   const selectedDayLogs = selectedDate
     ? filteredLogs.filter(log => log.workDate === selectedDate)
@@ -281,6 +370,28 @@ export default function App() {
     setMessage('')
   }
 
+  async function handleSignOut() {
+    try {
+      await signOut()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not sign out.')
+    }
+  }
+
+  async function reviewLocalMigration() {
+    if (!user) return
+    try {
+      const counts = await getMigrationCounts(user.id)
+      if (!counts.local) {
+        setMessage('No local work logs were found to migrate.')
+        return
+      }
+      setShowMigration(true)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not inspect local migration data.')
+    }
+  }
+
   function openNewForm() {
     setEditingId(null)
     setForm({ ...emptyForm(), category: settings.defaultCategory })
@@ -302,12 +413,13 @@ export default function App() {
     }
     if (!Number.isSafeInteger(duration) || duration <= 0) return setError('Duration must be greater than zero.')
     if (!(CATEGORIES as readonly string[]).includes(form.category)) return setError('Please select a valid category.')
+    if (!user) return setError('Sign in before saving work logs.')
     const now = new Date().toISOString()
     try {
       if (editingId) {
-        const existing = await db.workLogs.get(editingId)
+        const existing = logs.find(log => log.id === editingId)
         if (!existing) return setError('This work log no longer exists. Refresh the page and try again.')
-        await db.workLogs.put({
+        await updateCloudWorkLog(user.id, {
           ...existing,
           workDate: form.workDate,
           startTime: form.startTime,
@@ -332,8 +444,8 @@ export default function App() {
           createdAt: now,
           updatedAt: now,
         }
-        await db.workLogs.add(record)
-        setMessage(addAnother ? 'Work log saved. Add another activity.' : 'Work log saved on this device.')
+        await createWorkLog(user.id, record)
+        setMessage(addAnother ? 'Work log saved. Add another activity.' : 'Work log saved to your cloud account.')
       }
       const completedDate = form.workDate
       const completedCategory = form.category
@@ -341,8 +453,8 @@ export default function App() {
       setEditingId(null)
       setForm({ ...emptyForm(), workDate: completedDate, category: completedCategory, projectName: completedProject })
       await refreshLogs()
-    } catch {
-      setError('Could not save this work log. Please try again.')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not save this work log.')
     }
   }
 
@@ -388,12 +500,13 @@ export default function App() {
 
   async function deleteLog(id: string) {
     if (!window.confirm('Delete this work log? This cannot be undone.')) return
+    if (!user) return setError('Sign in before deleting work logs.')
     try {
-      await db.workLogs.delete(id)
+      await deleteCloudWorkLog(user.id, id)
       await refreshLogs()
       setMessage('Work log deleted.')
-    } catch {
-      setError('Could not delete this work log. Please try again.')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not delete this work log.')
     }
   }
 
@@ -432,8 +545,8 @@ export default function App() {
       URL.revokeObjectURL(url)
       setRestoreMessage('Backup downloaded.')
       setRestoreError('')
-    } catch {
-      setRestoreError('Could not create a backup. Please try again.')
+    } catch (reason) {
+      setRestoreError(reason instanceof Error ? reason.message : 'Could not create a backup.')
     }
   }
 
@@ -453,31 +566,39 @@ export default function App() {
 
   async function restoreBackup(mode: 'merge' | 'replace') {
     if (!backupPreview) return
+    if (!user) return setRestoreError('Sign in before restoring work logs.')
     const explanation = mode === 'replace'
       ? `Replace ALL ${logs.length} current work-log records with ${backupPreview.payload.records.length} records from this backup? This permanently removes current entries not present in the backup. This action cannot be undone.`
       : `Merge ${backupPreview.payload.records.length} records from this backup? Existing records with matching UUIDs will be kept and not overwritten.`
     if (!window.confirm(explanation)) return
     try {
       const imported = backupPreview.payload
-      const result = await db.transaction('rw', db.workLogs, db.settings, async () => {
-        if (mode === 'replace') await db.workLogs.clear()
-        const existingIds = new Set(await db.workLogs.toCollection().primaryKeys() as string[])
-        const records = imported.records.filter(record => !existingIds.has(record.id))
-        if (records.length) await db.workLogs.bulkAdd(records)
-        if (mode === 'replace' || !(await db.settings.get('app-settings'))) {
-          await db.settings.put({ key: 'app-settings', defaultCategory: imported.settings.defaultCategory })
+      let existingIds = new Set<string>()
+      if (mode === 'replace') await replaceWorkLogs(imported.records)
+      else {
+        for (let offset = 0; offset < imported.records.length; offset += 50) {
+          const ids = imported.records.slice(offset, offset + 50).map(record => record.id)
+          for (const id of await getWorkLogIds(user.id, ids)) existingIds.add(id)
         }
-        return { added: records.length, skipped: imported.records.length - records.length }
-      })
+        for (let offset = 0; offset < imported.records.length; offset += 50) {
+          await importWorkLogBatch(user.id, imported.records.slice(offset, offset + 50))
+        }
+      }
+      if (mode === 'replace' || !(await db.settings.get('app-settings'))) {
+        await db.settings.put({ key: 'app-settings', defaultCategory: imported.settings.defaultCategory })
+      }
       setBackupPreview(null)
       if (fileInput.current) fileInput.current.value = ''
+      const freshLogs = await getWorkLogs(user.id)
+      setLogs(freshLogs)
+      const freshIds = new Set(freshLogs.map(log => log.id))
+      const added = imported.records.filter(record => freshIds.has(record.id) && !existingIds.has(record.id)).length
       setRestoreMessage(mode === 'replace'
-        ? `Restore complete. Replaced data with ${result.added} work logs.`
-        : `Restore complete. Added ${result.added} work logs; kept ${result.skipped} matching existing records.`)
+        ? `Restore complete. Replaced cloud data with ${freshLogs.length} work logs.`
+        : `Restore complete. Added ${added} work logs; matching UUIDs were kept unchanged.`)
       setRestoreError('')
-      await refreshLogs()
-    } catch {
-      setRestoreError('Restore failed. No partial data was saved; existing records were preserved.')
+    } catch (reason) {
+      setRestoreError(reason instanceof Error ? reason.message : 'Restore failed. Existing cloud records were not overwritten; retry to continue.')
     }
   }
 
@@ -488,6 +609,31 @@ export default function App() {
     ...Array.from({ length: (new Date(calendarYear, calendarMonthIndex, 1).getDay() + 6) % 7 }, () => null),
     ...Array.from({ length: new Date(calendarYear, calendarMonthIndex + 1, 0).getDate() }, (_, index) => index + 1),
   ]
+
+  if (!isSupabaseConfigured) return <main className="auth-page">
+    <section className="auth-card">
+      <div className="auth-brand"><span className="brand-mark"><Activity size={21} /></span><strong>WorkLog</strong></div>
+      <h1>Connect your Supabase project</h1>
+      <p className="auth-description">Add the project URL and publishable key to a local <code>.env</code> file, then restart Vite. Existing IndexedDB records have not been changed.</p>
+      <div className="alert warning">Required: <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_ANON_KEY</code>. See the README for setup steps.</div>
+    </section>
+  </main>
+  if (authLoading) return <main className="auth-page"><section className="auth-card"><div className="empty-state">Restoring your secure session…</div></section></main>
+  if (passwordRecovery) return <AuthScreen recovery onRecoveryComplete={() => {
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
+    setPasswordRecovery(false)
+  }} />
+  if (!user) return <AuthScreen initialError={authStateError} />
+  if (loading || loadedUserId !== user.id) return <main className="auth-page"><section className="auth-card"><div className="empty-state">Loading your private cloud workspace…</div></section></main>
+  if (showMigration) return <MigrationScreen
+    user={user}
+    onSkip={() => setShowMigration(false)}
+    onComplete={() => {
+      localStorage.setItem(`worklog-migration-complete:${user.id}`, 'true')
+      setShowMigration(false)
+      void refreshLogs().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : 'Could not refresh cloud work logs.'))
+    }}
+  />
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -503,8 +649,8 @@ export default function App() {
           <Icon size={17} />{label}
         </button>)}
       </nav>
-      <div className="sidebar-note"><BriefcaseBusiness size={17} /><strong>Personal workspace</strong><p>Your work notes stay in this browser on this device.</p></div>
-      <div className="sidebar-footer">VERSION {APP_VERSION} · LOCAL MODE</div>
+      <div className="sidebar-note account-note"><BriefcaseBusiness size={17} /><strong>{user.email}</strong><p>Private cloud workspace</p><button className="account-action" onClick={() => void handleSignOut()}><LogOut size={14} /> Sign out</button></div>
+      <div className="sidebar-footer">VERSION {APP_VERSION} · CLOUD MODE</div>
     </aside>
 
     <main className="main-content">
@@ -513,9 +659,10 @@ export default function App() {
           <h1>{screen === 'dashboard' ? 'Dashboard' : screen === 'add' ? (editingId ? 'Edit work log' : 'Add work log') : screen === 'history' ? 'Work log history' : 'Settings'}</h1>
           <p>{screen === 'history' ? 'Browse, search and filter your recorded activities.' : screen === 'settings' ? 'Manage your preferences and personal data backups.' : 'Capture what you worked on. Review and export it later.'}</p>
         </div>
-        <div className="date-chip"><CalendarDays size={16} />{new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}</div>
+        <div className="topbar-actions"><details className="account-menu"><summary><UserRound size={15} /><span>Account</span></summary><div className="account-menu-popover"><strong>{user.email}</strong><button onClick={() => void handleSignOut()}><LogOut size={14} /> Sign out</button></div></details><div className={`cloud-chip ${cloudStatus}`}><span className="privacy-dot" />{cloudStatus === 'connected' ? 'Cloud connected' : cloudStatus === 'offline' ? 'Offline · changes unavailable' : cloudStatus === 'error' ? 'Cloud unavailable' : 'Checking cloud…'}</div><div className="date-chip"><CalendarDays size={16} />{new Date().toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}</div></div>
       </header>
 
+      {error && screen !== 'dashboard' && <div className="alert error" role="alert">{error}</div>}
       {screen === 'dashboard' && <>
         <section className="stats-grid dashboard-stats">
           <StatCard icon={<Clock3 size={18} />} color="blue" label="TODAY'S WORK DURATION" value={formatDuration(totalToday)} />
@@ -627,13 +774,14 @@ export default function App() {
           <div className="settings-row"><div><strong>Default category</strong><p>Preselected when you start a new work log.</p></div><select aria-label="Default category" value={settings.defaultCategory} onChange={event => void saveSettings(event.target.value as Category)}>{CATEGORIES.map(category => <option key={category}>{category}</option>)}</select></div>
           <div className="settings-row"><div><strong>Categories</strong><p>Available categories in your work log form.</p></div><div className="settings-chips">{CATEGORIES.map(category => <span className="category-tag" key={category}>{category}</span>)}</div></div>
           <div className="settings-row"><div><strong>Projects / workstreams</strong><p>Projects currently used in your saved entries.</p></div><div className="settings-chips">{Array.from(new Set(logs.map(log => log.projectName).filter((project): project is string => Boolean(project)))).sort().map(project => <span className="category-tag" key={project}>{project}</span>)}{!logs.some(log => log.projectName) && <span className="settings-muted">No project names saved yet.</span>}</div></div>
+          <div className="settings-row"><div><strong>Local data migration</strong><p>Review and retry transferring work logs stored in this browser.</p></div><button className="btn-secondary" onClick={() => void reviewLocalMigration()}><Upload size={15} /> Review local records</button></div>
         </section>
         <section className="panel settings-panel backup-panel">
           <div className="panel-heading"><div><h2>Data backup and restore</h2><p>Back up your local work logs or restore from a JSON backup.</p></div></div>
           <div className="backup-actions"><button className="btn-primary" onClick={() => void downloadBackup()}><Download size={16} /> Download Backup</button><button className="btn-secondary" onClick={() => fileInput.current?.click()}><Upload size={16} /> Import Backup</button>
             <input ref={fileInput} type="file" accept=".json,application/json" className="visually-hidden" aria-label="Import backup file" onChange={event => void inspectBackup(event.target.files?.[0])} />
           </div>
-          <p className="backup-note">Backups include all work-log records, your default category, category information and project names. Data is stored locally in this browser.</p>
+          <p className="backup-note">Backups include your cloud work logs, default category, categories and project names. Merge keeps matching UUIDs unchanged; replace swaps your cloud records.</p>
           {backupPreview && <div className="backup-preview">
             <strong>Backup ready to restore</strong><span>{backupPreview.fileName} · {backupPreview.payload.records.length} records</span>
             <label className="restore-mode"><input type="radio" name="restoreMode" checked={restoreMode === 'merge'} onChange={() => setRestoreMode('merge')} /> Merge — add records, keeping matching UUIDs unchanged</label>
@@ -644,9 +792,9 @@ export default function App() {
           {restoreMessage && <div className="alert success" role="status"><Check size={16} />{restoreMessage}</div>}
           {restoreError && <div className="alert error" role="alert">{restoreError}</div>}
         </section>
-        <section className="panel settings-panel privacy-panel"><div className="panel-heading"><div><h2>Privacy</h2><p>WorkLog Tracker works independently from Jira.</p></div></div><p>Your work logs are stored only in this browser on this device. No Jira authentication, issue IDs or Jira API connection are required.</p><span className="settings-muted">Application version {APP_VERSION} · Local mode</span></section>
+        <section className="panel settings-panel privacy-panel"><div className="panel-heading"><div><h2>Privacy</h2><p>WorkLog Tracker works independently from Jira.</p></div></div><p>Your work logs are stored in your authenticated Supabase account and protected by database row-level security. No Jira authentication, issue IDs or Jira API connection are required. IndexedDB records are retained as a migration source.</p><span className="settings-muted">Application version {APP_VERSION} · Cloud mode</span></section>
       </div>}
-      <footer className="privacy-footer"><span><span className="privacy-dot" /> Stored locally on this device</span><span>WorkLog Tracker · Personal workspace</span></footer>
+      <footer className="privacy-footer"><span><span className="privacy-dot" /> Cloud data · synced for {user.email}</span><span>WorkLog Tracker · Personal workspace</span></footer>
     </main>
   </div>
 }

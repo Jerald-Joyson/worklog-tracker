@@ -1,21 +1,37 @@
-# WorkLog Tracker — starter MVP
+# WorkLog Tracker
 
-A personal, Jira-independent work log app. The current milestone includes:
-- Add a work log with date, 24-hour start time, title, description, duration, category and optional project/workstream.
-- Calculate and display the end time, including activities that cross midnight.
-- Persist records in IndexedDB using Dexie.
-- Show today's totals and recent entries.
-- Edit work logs, including historical records that need a start time.
-- Browse work logs in a monthly calendar or searchable/filterable list.
-- Duplicate activities into a prefilled new-entry form.
-- Download and transactionally merge or replace data from versioned JSON backups.
-- Configure the default work-log category.
-- Delete saved entries.
-- Responsive desktop and mobile layout.
+A personal, Jira-independent work log app. It uses Supabase Authentication and PostgreSQL for cloud records while retaining the existing Dexie/IndexedDB database as a migration source. Existing features include calendar and list history, search and date filtering, summaries, duplicate/edit/delete, and versioned JSON backup and restore.
 
 ## Requirements
+
 - Node.js 20.19+ or 22.12+
 - npm
+- A Supabase project
+
+## Supabase setup
+
+1. Create a Supabase project.
+2. In **Project Settings → API** (or **API Keys** in the newer dashboard), copy the project URL and the client-side **publishable** key. The legacy `anon` key is also supported. Never use a `service_role` or secret key in this application.
+3. Copy `.env.example` to `.env` and set:
+
+   ```dotenv
+   VITE_SUPABASE_URL=https://your-project-id.supabase.co
+   VITE_SUPABASE_ANON_KEY=your-publishable-or-anon-key
+   ```
+
+   `VITE_SUPABASE_PUBLISHABLE_KEY` can be used instead of `VITE_SUPABASE_ANON_KEY` for the newer key format. Environment variables are embedded in the browser build; only public client keys belong here.
+4. Apply the checked-in database migration from the repository root:
+
+   ```bash
+   npx supabase init
+   npx supabase login
+   npx supabase link --project-ref your-project-id
+   npx supabase db push
+   ```
+
+   `supabase init` creates the local CLI configuration because this app did not previously have one; keep the checked-in migration file in `supabase/migrations`. Alternatively, run `supabase/migrations/20261130000000_work_logs_auth.sql` in the Supabase SQL Editor. The migration creates the schema, indexes, update trigger, RLS policies and atomic per-user replacement function. Applying it is required; creating a table manually is not sufficient.
+5. In **Authentication → URL Configuration**, add your local URL (for example `http://localhost:5173`) and deployed application URL to the allowed redirect URLs. Configure the email provider and signup confirmation policy to suit your project.
+6. Start the app. After signup/sign-in, any existing IndexedDB records are counted and shown for explicit review and migration. Local records are retained; migration preserves UUIDs and incomplete start times, never overwrites existing cloud rows, and can be retried.
 
 ## Run locally
 
@@ -33,8 +49,14 @@ npm run build
 npm run preview
 ```
 
-## Data storage
-Records are stored in the browser's IndexedDB database named `WorkLogTrackerDB`. They remain on this browser/device and are not synced to other devices. Dexie migrations preserve existing records and convert their IDs to UUIDs; historical records without start times remain available and are marked for completion rather than assigned a guessed time. Clearing browser site data can delete records, so export/backup functionality is a planned next step. The app does not require a Jira issue ID or Jira connection.
+For deployment, configure the same `VITE_SUPABASE_URL` and public key in the hosting provider's build environment, then build the Vite app. Keep `.env` private; it is ignored by Git. Add the final deployed URL to the Supabase Auth redirect allowlist.
 
-## Current scope
-Work logs remain independent of Jira. The app currently supports local activity management, calendar and list history, search and date filtering, JSON backup/restore and a dashboard. XLSX export and installable PWA support remain future milestones.
+## Data, security and compatibility
+
+Cloud work-log CRUD runs through the service layer and Supabase client. PostgreSQL RLS restricts reads, inserts, updates and deletes to `auth.uid() = user_id`. No service-role key or separate backend server is used. Work dates and wall-clock start times are stored as PostgreSQL `date` and `time` values; historical records with no start time remain nullable and are flagged for completion in the app. End times continue to be calculated from local work date, start time and duration.
+
+The browser's `WorkLogTrackerDB` remains available for migration and local application preferences. Cloud records are the dashboard's source of truth after sign-in. Local migration records are never automatically deleted. JSON backups export cloud work logs; merge keeps matching IDs unchanged, while replace performs one atomic per-user database operation.
+
+## Validation
+
+Run `npm run build` for TypeScript checking and the production Vite build. Live authentication, database access and RLS behavior require a configured Supabase project and authenticated test accounts; they cannot be verified from a build alone.
